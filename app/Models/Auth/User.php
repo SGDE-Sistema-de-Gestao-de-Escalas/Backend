@@ -32,10 +32,12 @@ class User extends Authenticatable
         'last_name',
         'email',
         'password',
+        'has_password',
         'provider',
         'provider_id',
         'is_active',
         'anonymized_at',
+        'deactivation_requested_at',
     ];
 
     /**
@@ -58,8 +60,10 @@ class User extends Authenticatable
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
+            'has_password' => 'boolean',
             'is_active' => 'boolean',
             'anonymized_at' => 'datetime',
+            'deactivation_requested_at' => 'datetime',
         ];
     }
 

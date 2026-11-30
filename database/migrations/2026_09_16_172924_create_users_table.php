@@ -19,11 +19,13 @@ return new class extends Migration
             $table->string('email')->unique();
             $table->timestamp('email_verified_at')->nullable();
             $table->string('password');
+            $table->boolean('has_password')->default(true);
             $table->string('provider')->nullable();
             $table->string('provider_id')->nullable();
             $table->rememberToken()->nullable();
             $table->boolean('is_active')->default(true);
             $table->timestamp('anonymized_at')->nullable();
+            $table->timestamp('deactivation_requested_at')->nullable();
             $table->timestamps();
             $table->softDeletes();
 

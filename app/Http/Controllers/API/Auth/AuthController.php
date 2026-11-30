@@ -27,11 +27,12 @@ class AuthController extends Controller
             'remember_me' => 'boolean'
         ]);
 
-        $cookieMinutes = !empty($credentials['remember_me'])
-            ? AuthService::REMEMBER_MINUTES
-            : AuthService::SESSION_MINUTES;
+        $remember = !empty($credentials['remember_me']);
+        $cookieMinutes = $remember
+            ? AuthService::rememberMinutes()
+            : AuthService::sessionMinutes();
 
-        $authData = $this->authService->attemptLogin($credentials, $cookieMinutes);
+        $authData = $this->authService->attemptLogin($credentials, $cookieMinutes, $remember);
 
         $cookie = $this->authService->makeAuthCookie($authData['token'], $cookieMinutes, $request);
 
@@ -44,7 +45,7 @@ class AuthController extends Controller
     {
         $user = $request->user();
 
-        $user->load('role');
+        $user->load(['role', 'assistant.school']);
 
         return new UserResource($user);
     }
@@ -52,6 +53,9 @@ class AuthController extends Controller
     public function updateMe(UpdateUserRequest $request): UserResource
     {
         $user = $request->user();
+        if (! $user->isAdmin()) {
+            abort(403, 'Os assistentes operacionais não podem alterar os seus dados cadastrais diretamente. Contacte a administração escolar.');
+        }
         $updatedUser = $this->userService->update($user, $request->validated());
 
         return (new UserResource($updatedUser))
@@ -76,14 +80,24 @@ class AuthController extends Controller
 
     public function updatePassword(Request $request): JsonResponse
     {
-        $validated = $request->validate([
-            'current_password' => 'required|string|current_password:sanctum',
-            'new_password' => ['required', 'string', 'confirmed', new StrongPassword($request->user()->email)],
+        $user = $request->user();
+        $hasPassword = (bool) $user->has_password;
+
+        $rules = [
+            'new_password' => ['required', 'string', 'confirmed', new StrongPassword($user->email)],
+        ];
+
+        if ($hasPassword) {
+            $rules['current_password'] = 'required|string|current_password:sanctum';
+        }
+
+        $validated = $request->validate($rules);
+
+        $this->authService->updatePassword($user, $validated['new_password']);
+
+        return response()->json([
+            'message' => $hasPassword ? 'Password atualizada com sucesso.' : 'Password definida com sucesso.',
         ]);
-
-        $this->authService->updatePassword($request->user(), $validated['new_password']);
-
-        return response()->json(['message' => 'Password atualizada com sucesso.']);
     }
 
     public function logout(Request $request): JsonResponse

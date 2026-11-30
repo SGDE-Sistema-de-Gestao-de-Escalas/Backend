@@ -8,6 +8,7 @@ use App\Services\Schedules\ScheduleIntegrityService;
 use App\Enums\NotificationEvent;
 use App\Enums\NotificationType;
 use App\Models\Absences\Absence;
+use App\Models\Assistants\Assistant;
 use App\Models\Assistants\AssistantException;
 use App\Models\Assistants\AssistantTemporaryAssignments;
 use App\Models\Auth\User;
@@ -126,6 +127,28 @@ class NotificationService
         );
     }
 
+    public function transferRecalculationRequired(
+        string $originSchoolId,
+        string $assistantId,
+        array $dates,
+        bool $removed = false,
+        ?User $actor = null,
+    ): int {
+        if ($dates === []) {
+            return 0;
+        }
+
+        $assistant = Assistant::with('user')->find($assistantId);
+
+        return $this->scheduleRecalculationRequired(
+            $originSchoolId,
+            ['requires_recalculation' => true, 'affected_dates' => $dates],
+            $assistant ? $this->nameOf($assistant) : null,
+            $removed ? 'remoção da cedência temporária' : 'cedência temporária',
+            $actor,
+        );
+    }
+
     /**
      * Geração terminou com conflitos de cobertura obrigatória.
      *
@@ -182,13 +205,19 @@ class NotificationService
     public function deactivationRequested(User $requester, ?string $reason = null): int
     {
         $requester->loadMissing('assistant');
+        $assistantId = $requester->assistant?->id;
+        $link = $assistantId ? "/profile/{$assistantId}" : '/assistants';
 
         return $this->notifyAdmins(
             NotificationEvent::DeactivationRequested,
-            'Pedido de desativação de conta',
-            "{$requester->name} pediu a desativação da conta.".($reason ? " Motivo: {$reason}" : ''),
+            'Pedido de anonimização de dados',
+            "{$requester->name} pediu a anonimização dos dados e desativação da conta.".($reason ? " Motivo: {$reason}" : ''),
             $requester->assistant?->school_id,
-            ['user_id' => $requester->id, 'link' => '/assistants'],
+            [
+                'user_id' => $requester->id,
+                'assistant_id' => $assistantId,
+                'link' => $link,
+            ],
         );
     }
 

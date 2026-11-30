@@ -43,9 +43,15 @@ class UserResource extends JsonResource
                 'anonymize' => 'Os dados pessoais serão anonimizados e o histórico será mantido.',
                 default => null,
             },
+            'has_password' => (bool) ($this->has_password ?? true),
+            'provider' => $this->provider,
             'assistant_id' => $this->assistant?->id,
             'school_id' => $this->assistant?->school_id,
             'school_name' => $this->assistant?->school?->name,
+            'internal_number' => $this->assistant?->internal_number,
+            'mecanografico' => $this->assistant?->internal_number,
+            'deactivation_requested' => $this->deactivation_requested_at !== null,
+            'deactivation_requested_at' => $this->deactivation_requested_at?->toIso8601String(),
             'role' => $this->whenLoaded('role', function () {
                 return $this->role->slug;
             }),
