@@ -84,6 +84,7 @@ class ScheduleGenerationService
         $daysSummary = [];
         $plannedEntriesByDate = [];
         $lunchBlocksByDate = [];
+        $transferPool = null;
 
         // =====================================================================
         // FASE 0: CICLO POR CADA DATA (DIA)
@@ -381,12 +382,14 @@ class ScheduleGenerationService
                 // -------------------------------------------------------------
                 $finalDeficits = $this->detectUncoveredSlices($dayAssignments, $rule, $effStart, $effEnd);
                 foreach ($finalDeficits as $deficit) {
+                    $transferPool ??= $this->loadTransferCandidatePool($schoolId, $startDate, $endDate);
                     $transferCandidates = $this->findTransferCandidates(
                         $schoolId,
                         $date,
                         $weekday,
                         $deficit['start'],
-                        $deficit['end']
+                        $deficit['end'],
+                        $transferPool
                     );
 
                     $conflicts[] = [
@@ -1922,18 +1925,22 @@ class ScheduleGenerationService
      * Pesquisa candidatos de Mobilidade Temporária Inter-Escolas (available_for_transfer = true)
      * avaliando o impacto na escola de origem (causes_origin_shortfall: score 96 vs 72).
      *
-     * @return list<array<string, mixed>>
+    /**
+     * Pré-carrega em lote (O(1) queries) todos os assistentes transferíveis de outras escolas,
+     * as suas ausências no intervalo e as regras obrigatórias das escolas de origem,
+     * eliminando queries N+1 quando existem múltiplos défices ou candidatos.
+     *
+     * @return array{
+     *     candidates: Collection<int, Assistant>,
+     *     absences_by_assistant: Collection<string, Collection<int, Absence>>,
+     *     origin_rules_by_school: Collection<string, Collection<int, ScheduleRule>>
+     * }
      */
-    public function findTransferCandidates(
+    private function loadTransferCandidatePool(
         string $destinationSchoolId,
-        string $date,
-        int $weekday,
-        int $startMin,
-        int $endMin
+        string $startDate,
+        string $endDate
     ): array {
-        $startStr = $this->toTimeStr($startMin);
-        $endStr = $this->toTimeStr($endMin);
-
         $candidates = Assistant::with([
             'user',
             'school',
@@ -1949,17 +1956,76 @@ class ScheduleGenerationService
             ->orderBy('id')
             ->get();
 
+        if ($candidates->isEmpty()) {
+            return [
+                'candidates' => $candidates,
+                'absences_by_assistant' => collect(),
+                'origin_rules_by_school' => collect(),
+            ];
+        }
+
+        $candidateIds = $candidates->pluck('id')->all();
+        $originSchoolIds = $candidates->pluck('school_id')->filter()->unique()->values()->all();
+
+        $absencesByAssistant = Absence::whereIn('assistant_id', $candidateIds)
+            ->whereDate('valid_from', '<=', $endDate)
+            ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $startDate))
+            ->get()
+            ->groupBy('assistant_id');
+
+        $originRulesBySchool = ScheduleRule::with(['activityType', 'assistants'])
+            ->whereIn('school_id', $originSchoolIds)
+            ->where('type', 'mandatory')
+            ->whereDate('valid_from', '<=', $endDate)
+            ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $startDate))
+            ->get()
+            ->groupBy('school_id');
+
+        return [
+            'candidates' => $candidates,
+            'absences_by_assistant' => $absencesByAssistant,
+            'origin_rules_by_school' => $originRulesBySchool,
+        ];
+    }
+
+    /**
+     * @param  array{
+     *     candidates: Collection<int, Assistant>,
+     *     absences_by_assistant: Collection<string, Collection<int, Absence>>,
+     *     origin_rules_by_school: Collection<string, Collection<int, ScheduleRule>>
+     * }|null  $prefetchedPool
+     * @return list<array<string, mixed>>
+     */
+    public function findTransferCandidates(
+        string $destinationSchoolId,
+        string $date,
+        int $weekday,
+        int $startMin,
+        int $endMin,
+        ?array $prefetchedPool = null
+    ): array {
+        $startStr = $this->toTimeStr($startMin);
+        $endStr = $this->toTimeStr($endMin);
+
+        $pool = $prefetchedPool ?? $this->loadTransferCandidatePool($destinationSchoolId, $date, $date);
+        $candidates = $pool['candidates'];
+        $absencesByAssistant = $pool['absences_by_assistant'];
+        $originRulesBySchool = $pool['origin_rules_by_school'];
+
         $results = [];
         foreach ($candidates as $candidate) {
             $fullDayAbsence = false;
             $absenceOverlapsDeficit = false;
             $partialAbsenceDetail = null;
 
-            // Verificar faltas do assistente para a data
-            $absences = Absence::where('assistant_id', $candidate->id)
-                ->whereDate('valid_from', '<=', $date)
-                ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $date))
-                ->get();
+            // Verificar faltas do assistente para a data (em memória a partir do lote pré-carregado)
+            $absences = $absencesByAssistant->get($candidate->id, collect())
+                ->filter(function (Absence $abs) use ($date) {
+                    $from = $abs->valid_from?->format('Y-m-d');
+                    $until = $abs->valid_until?->format('Y-m-d');
+
+                    return ($from === null || $from <= $date) && ($until === null || $until >= $date);
+                });
 
             foreach ($absences as $abs) {
                 if (empty($abs->start_time) && empty($abs->end_time)) {
@@ -2079,26 +2145,26 @@ class ScheduleGenerationService
                 }
             }
 
-            // Verificar se causa rutura de mínimos em alguma regra obrigatória da escola de origem
-            $originRules = ScheduleRule::with('activityType')
-                ->where('school_id', $candidate->school_id)
-                ->where('type', 'mandatory')
-                ->whereDate('valid_from', '<=', $date)
-                ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $date))
-                ->whereHas('assistants', fn ($q) => $q->where('assistants.id', $candidate->id))
-                ->get()
-                ->filter(function (ScheduleRule $r) use ($weekday, $startMin, $endMin) {
+            // Verificar se causa rutura de mínimos em alguma regra obrigatória da escola de origem (em memória)
+            $originRules = $originRulesBySchool->get($candidate->school_id, collect())
+                ->filter(function (ScheduleRule $r) use ($candidate, $date, $weekday, $startMin, $endMin) {
+                    $from = $r->valid_from?->format('Y-m-d');
+                    $until = $r->valid_until?->format('Y-m-d');
+                    if (($from !== null && $date < $from) || ($until !== null && $date > $until)) {
+                        return false;
+                    }
+
                     return in_array($weekday, $r->days_of_week ?? [], true)
-                        && $this->intervalsOverlap($startMin, $endMin, $this->toMinutes($r->period_start), $this->toMinutes($r->period_end));
+                        && $this->intervalsOverlap($startMin, $endMin, $this->toMinutes($r->period_start), $this->toMinutes($r->period_end))
+                        && $r->assistants->contains('id', $candidate->id);
                 });
 
             $causesOriginShortfall = false;
             $originImpactDetail = null;
 
             foreach ($originRules as $oRule) {
-                $availableCountInOrigin = $oRule->assistants()
-                    ->where('assistants.id', '!=', $candidate->id)
-                    ->whereNull('assistants.deleted_at')
+                $availableCountInOrigin = $oRule->assistants
+                    ->filter(fn (Assistant $a) => $a->id !== $candidate->id && $a->deleted_at === null)
                     ->count();
 
                 if ($availableCountInOrigin < $oRule->min) {

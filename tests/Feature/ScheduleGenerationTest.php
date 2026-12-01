@@ -1239,4 +1239,92 @@ public function test_idempotency_key_reused_with_other_range_generates_fresh_sch
         $this->assertSame('warn', $byCode->get('post-school-empty')['status']);
         $this->assertSame('error', $byCode->get('post-deterministic')['status']);
     }
+
+    public function test_find_transfer_candidates_avoids_n_plus_one_queries(): void
+    {
+        $otherSchool = School::create([
+            'name' => 'Escola Secundária N+1',
+            'acronym' => 'ESN',
+            'active' => true,
+        ]);
+
+        $originActivity = ActivityType::create([
+            'school_id' => $otherSchool->id,
+            'name' => 'Portaria Origem',
+            'color' => '#3B82F6',
+            'active' => true,
+        ]);
+
+        $externals = [];
+        for ($i = 1; $i <= 6; $i++) {
+            $externals[] = $this->createAssistantWithShift(
+                name: "Externo {$i}",
+                internalNumber: "EXT-0{$i}",
+                entryTime: '08:00:00',
+                exitTime: '16:00:00',
+                lunchEnabled: true,
+                lunchStart: '12:00:00',
+                lunchEnd: '13:00:00',
+                lunchDuration: 60,
+                days: [0],
+                school: $otherSchool,
+                availableForTransfer: true
+            );
+        }
+
+        // Regra na escola de origem com apenas 1 assistente (sem suplente -> causes_origin_shortfall = true)
+        $tightRule = ScheduleRule::create([
+            'school_id' => $otherSchool->id,
+            'activity_type_id' => $originActivity->id,
+            'period_start' => '08:00',
+            'period_end' => '10:00',
+            'min' => 1,
+            'type' => 'mandatory',
+            'valid_from' => '2026-01-01',
+            'days_of_week' => [0],
+        ]);
+        $tightRule->assistants()->attach($externals[0]->id, ['priority' => 1]);
+
+        // Regra na escola de origem com suplente (min=1, 2 assistentes -> causes_origin_shortfall = false)
+        $coveredRule = ScheduleRule::create([
+            'school_id' => $otherSchool->id,
+            'activity_type_id' => $originActivity->id,
+            'period_start' => '08:00',
+            'period_end' => '10:00',
+            'min' => 1,
+            'type' => 'mandatory',
+            'valid_from' => '2026-01-01',
+            'days_of_week' => [0],
+        ]);
+        $coveredRule->assistants()->attach($externals[1]->id, ['priority' => 1]);
+        $coveredRule->assistants()->attach($externals[2]->id, ['priority' => 2]);
+
+        $service = app(\App\Services\Schedules\ScheduleGenerationService::class);
+        $loadPool = new \ReflectionMethod($service, 'loadTransferCandidatePool');
+        $loadPool->setAccessible(true);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+
+        $pool = $loadPool->invoke($service, $this->school->id, '2026-11-02', '2026-11-30');
+        $queriesForPool = count(DB::getQueryLog());
+
+        // Chamar findTransferCandidates várias vezes com o pool pré-carregado não pode disparar NENHUMA query SQL adicional
+        $first = $service->findTransferCandidates($this->school->id, '2026-11-02', 0, 480, 600, $pool);
+        $second = $service->findTransferCandidates($this->school->id, '2026-11-09', 0, 480, 600, $pool);
+        $queriesAfterCalls = count(DB::getQueryLog());
+
+        DB::disableQueryLog();
+
+        // Pool usa apenas queries em lote constantes (sem escalar com o nº de assistentes ou regras)
+        $this->assertLessThanOrEqual(11, $queriesForPool);
+        $this->assertSame($queriesForPool, $queriesAfterCalls);
+
+        $byId = collect($first)->keyBy('assistant_id');
+        $this->assertCount(6, $first);
+        $this->assertCount(6, $second);
+        $this->assertTrue($byId->get($externals[0]->id)['causes_origin_shortfall']);
+        $this->assertFalse($byId->get($externals[1]->id)['causes_origin_shortfall']);
+        $this->assertFalse($byId->get($externals[3]->id)['causes_origin_shortfall']);
+    }
 }
