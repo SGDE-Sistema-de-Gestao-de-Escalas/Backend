@@ -87,11 +87,15 @@ class DashboardBootstrapController extends Controller
         // 2. Escalas (janela de datas solicitada)
         $schedules = Schedule::query()
             ->with([
-                'assistant.user',
-                'assistant.school',
+                'assistant' => fn ($q) => $q->withTrashed()->with([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'school',
+                ]),
                 'scheduleEntries.activityType',
                 'scheduleEntries.scheduleRule',
-                'scheduleEntries.replacedAssistant.user',
+                'scheduleEntries.replacedAssistant' => fn ($q) => $q->withTrashed()->with([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                ]),
             ])
             ->when($schoolId !== '', fn ($q) => $q->where('school_id', $schoolId))
             ->when($startDate && $endDate, fn ($q) => $q->whereDate('week_start', '<=', $endDate)->whereDate('week_end', '>=', $startDate))
