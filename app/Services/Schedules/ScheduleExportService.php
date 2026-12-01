@@ -402,7 +402,13 @@ class ScheduleExportService
         // Apenas entradas de escalas PUBLICADAS (status = 'published')
         $entries = ScheduleEntry::whereBetween('date', [$gridStart, $gridEnd])
             ->whereHas('schedule', fn ($q) => $q->where('school_id', $school->id)->where('status', 'published'))
-            ->with(['schedule.assistant.user', 'activityType'])
+            ->with([
+                'schedule.assistant' => fn ($q) => $q->withTrashed()->with([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'assistantScheduleProfiles.shifts.shiftDays',
+                ]),
+                'activityType',
+            ])
             ->orderBy('start_time')
             ->get();
 
@@ -416,14 +422,21 @@ class ScheduleExportService
         foreach ($entries as $entry) {
             $assistant = $entry->schedule?->assistant;
             if ($assistant && ! $schoolAssistants->has((string) $assistant->id)) {
-                $assistant->loadMissing(['user', 'assistantScheduleProfiles.shifts.shiftDays']);
+                $assistant->loadMissing([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'assistantScheduleProfiles.shifts.shiftDays',
+                ]);
                 $schoolAssistants->put((string) $assistant->id, $assistant);
             }
         }
 
         if ($assistantFilterId !== null && $assistantFilterId !== '' && $assistantFilterId !== 'all') {
             if (! $schoolAssistants->has((string) $assistantFilterId)) {
-                $extraAssistant = Assistant::with(['user', 'assistantScheduleProfiles.shifts.shiftDays'])
+                $extraAssistant = Assistant::withTrashed()
+                    ->with([
+                        'user' => fn ($uq) => $uq->withTrashed(),
+                        'assistantScheduleProfiles.shifts.shiftDays',
+                    ])
                     ->find($assistantFilterId);
                 if ($extraAssistant) {
                     $schoolAssistants->put((string) $extraAssistant->id, $extraAssistant);
@@ -630,9 +643,12 @@ class ScheduleExportService
                 $periodSubtitle .= " · {$absentDaysCount} " . ($absentDaysCount === 1 ? 'falta programada' : 'faltas programadas');
             }
 
+            $isAnonymized = (bool) ($assistant->is_anonymized || $assistant->user?->anonymized_at);
             $sheets[] = [
-                'assistant_name' => trim(($assistant->user->first_name ?? '') . ' ' . ($assistant->user->last_name ?? '')),
-                'assistant_code' => $assistant->internal_number ?? '',
+                'assistant_name' => $isAnonymized
+                    ? 'Assistente Anonimizado'
+                    : trim(($assistant->user->first_name ?? '') . ' ' . ($assistant->user->last_name ?? '')),
+                'assistant_code' => $isAnonymized ? 'Anonimizado (RGPD)' : ($assistant->internal_number ?? ''),
                 'period_subtitle' => $periodSubtitle,
                 'has_unpublished' => $hasUnpublished,
                 'weeks' => $weeks,
@@ -716,7 +732,13 @@ class ScheduleExportService
         // Apenas entradas de escalas PUBLICADAS (status = 'published')
         $entries = ScheduleEntry::whereBetween('date', [$startDate, $endDate])
             ->whereHas('schedule', fn ($q) => $q->where('school_id', $school->id)->where('status', 'published'))
-            ->with(['schedule.assistant.user', 'activityType'])
+            ->with([
+                'schedule.assistant' => fn ($q) => $q->withTrashed()->with([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'assistantScheduleProfiles.shifts.shiftDays',
+                ]),
+                'activityType',
+            ])
             ->orderBy('start_time')
             ->get();
 
@@ -735,14 +757,21 @@ class ScheduleExportService
         foreach ($entries as $entry) {
             $assistant = $entry->schedule?->assistant;
             if ($assistant && ! $schoolAssistants->has((string) $assistant->id)) {
-                $assistant->loadMissing(['user', 'assistantScheduleProfiles.shifts.shiftDays']);
+                $assistant->loadMissing([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'assistantScheduleProfiles.shifts.shiftDays',
+                ]);
                 $schoolAssistants->put((string) $assistant->id, $assistant);
             }
         }
 
         if ($assistantFilterId !== null && $assistantFilterId !== '' && $assistantFilterId !== 'all') {
             if (! $schoolAssistants->has((string) $assistantFilterId)) {
-                $extraAssistant = Assistant::with(['user', 'assistantScheduleProfiles.shifts.shiftDays'])
+                $extraAssistant = Assistant::withTrashed()
+                    ->with([
+                        'user' => fn ($uq) => $uq->withTrashed(),
+                        'assistantScheduleProfiles.shifts.shiftDays',
+                    ])
                     ->find($assistantFilterId);
                 if ($extraAssistant) {
                     $schoolAssistants->put((string) $extraAssistant->id, $extraAssistant);
@@ -1014,9 +1043,12 @@ class ScheduleExportService
                 ];
             }
 
+            $isAnonymized = (bool) ($assistant->is_anonymized || $assistant->user?->anonymized_at);
             $sheets[] = [
-                'assistant_name' => trim(($assistant->user->first_name ?? '') . ' ' . ($assistant->user->last_name ?? '')),
-                'assistant_code' => $assistant->internal_number ?? '',
+                'assistant_name' => $isAnonymized
+                    ? 'Assistente Anonimizado'
+                    : trim(($assistant->user->first_name ?? '') . ' ' . ($assistant->user->last_name ?? '')),
+                'assistant_code' => $isAnonymized ? 'Anonimizado (RGPD)' : ($assistant->internal_number ?? ''),
                 'legend_activities' => array_values($legendMap),
                 'has_unpublished' => $hasUnpublished,
                 'day_rows' => $dayRows,
@@ -1094,7 +1126,13 @@ class ScheduleExportService
         // Apenas entradas de escalas PUBLICADAS (status = 'published')
         $entries = ScheduleEntry::whereBetween('date', [$startDate, $endDate])
             ->whereHas('schedule', fn ($q) => $q->where('school_id', $school->id)->where('status', 'published'))
-            ->with(['schedule.assistant.user', 'activityType'])
+            ->with([
+                'schedule.assistant' => fn ($q) => $q->withTrashed()->with([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'assistantScheduleProfiles.shifts.shiftDays',
+                ]),
+                'activityType',
+            ])
             ->orderBy('start_time')
             ->get();
 
@@ -1108,14 +1146,21 @@ class ScheduleExportService
         foreach ($entries as $entry) {
             $assistant = $entry->schedule?->assistant;
             if ($assistant && ! $schoolAssistants->has((string) $assistant->id)) {
-                $assistant->loadMissing(['user', 'assistantScheduleProfiles.shifts.shiftDays']);
+                $assistant->loadMissing([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'assistantScheduleProfiles.shifts.shiftDays',
+                ]);
                 $schoolAssistants->put((string) $assistant->id, $assistant);
             }
         }
 
         if ($assistantFilterId !== null && $assistantFilterId !== '' && $assistantFilterId !== 'all') {
             if (! $schoolAssistants->has((string) $assistantFilterId)) {
-                $extraAssistant = Assistant::with(['user', 'assistantScheduleProfiles.shifts.shiftDays'])
+                $extraAssistant = Assistant::withTrashed()
+                    ->with([
+                        'user' => fn ($uq) => $uq->withTrashed(),
+                        'assistantScheduleProfiles.shifts.shiftDays',
+                    ])
                     ->find($assistantFilterId);
                 if ($extraAssistant) {
                     $schoolAssistants->put((string) $extraAssistant->id, $extraAssistant);
@@ -1211,14 +1256,21 @@ class ScheduleExportService
             $legendMap = [];
 
             foreach ($schoolAssistants as $assistant) {
-                if (! $assistant || ! $assistant->user) {
+                if (! $assistant) {
                     continue;
                 }
 
                 $assistantId = (string) $assistant->id;
-                $fullName = trim(($assistant->user->first_name ?? '') . ' ' . ($assistant->user->last_name ?? ''));
-                $code = $assistant->internal_number ?? '';
-                $absenceRecord = $absencesOnDate->get($assistantId);
+                $isAnonymized = (bool) ($assistant->is_anonymized || $assistant->user?->anonymized_at);
+                if (! $isAnonymized && ! $assistant->user) {
+                    continue;
+                }
+
+                $fullName = $isAnonymized
+                    ? 'Assistente Anonimizado'
+                    : trim(($assistant->user->first_name ?? '') . ' ' . ($assistant->user->last_name ?? ''));
+                $code = $isAnonymized ? 'Anonimizado (RGPD)' : ($assistant->internal_number ?? '');
+                $absenceRecord = $isAnonymized ? null : $absencesOnDate->get($assistantId);
                 $isFullDayAbsent = $absenceRecord !== null && (empty($absenceRecord->start_time) || empty($absenceRecord->end_time));
                 $aEntries = $byAssistant->get($assistantId, collect());
 
