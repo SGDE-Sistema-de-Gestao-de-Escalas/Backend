@@ -1145,4 +1145,98 @@ public function test_idempotency_key_reused_with_other_range_generates_fresh_sch
         // Não deve devolver o cache do primeiro porque o preserve_locked é diferente
         $this->assertNotSame($resp1->json('generated_at'), $resp2->json('generated_at'));
     }
+
+    public function test_post_validations_detect_real_invariant_violations(): void
+    {
+        $assistant = $this->createAssistantWithShift(
+            name: 'Assistente Auditoria',
+            internalNumber: 'P900',
+            entryTime: '08:00:00',
+            exitTime: '16:00:00',
+            lunchEnabled: true,
+            lunchStart: '12:00:00',
+            lunchEnd: '14:00:00',
+            lunchDuration: 60,
+            days: [0]
+        );
+
+        $service = app(\App\Services\Schedules\ScheduleGenerationService::class);
+
+        $loadSnapshot = new \ReflectionMethod($service, 'loadSnapshot');
+        $loadSnapshot->setAccessible(true);
+        $snapshot = $loadSnapshot->invoke($service, $this->school->id, '2026-11-02', '2026-11-02');
+
+        $calendarDays = [[
+            'date' => '2026-11-02',
+            'day_of_week' => 0,
+            'is_open' => true,
+            'opening_time' => '08:00',
+            'closing_time' => '18:00',
+            'lunch_start' => '12:00',
+            'lunch_end' => '14:00',
+            'lunch_duration_minutes' => 60,
+        ]];
+
+        // Entradas deliberadamente inválidas: fora do turno (17:00), adjacentes por fundir e horas mal reconciliadas
+        $plannedEntriesByDate = [
+            '2026-11-02' => [
+                [
+                    'assistant_id' => $assistant->id,
+                    'activity_type_id' => $this->portaria->id,
+                    'schedule_rule_id' => null,
+                    'start_min' => 480,
+                    'end_min' => 540,
+                    'start_time' => '08:00',
+                    'end_time' => '09:00',
+                    'is_locked' => false,
+                    'rule_type' => 'fallback',
+                ],
+                [
+                    'assistant_id' => $assistant->id,
+                    'activity_type_id' => $this->portaria->id,
+                    'schedule_rule_id' => null,
+                    'start_min' => 540,
+                    'end_min' => 1020,
+                    'start_time' => '09:00',
+                    'end_time' => '17:00',
+                    'is_locked' => false,
+                    'rule_type' => 'fallback',
+                ],
+            ],
+        ];
+
+        $hoursAccounting = [[
+            'date' => '2026-11-02',
+            'assistant_id' => $assistant->id,
+            'assistant_name' => 'Assistente Auditoria',
+            'contracted_minutes' => 420,
+            'assigned_specific_minutes' => 0,
+            'assigned_fallback_minutes' => 120, // Não bate certo com os 540 min planeados
+            'lunch_minutes' => 0,
+            'absence_minutes' => 0,
+            'school_closed_clipped_minutes' => 0,
+        ]];
+
+        $runPostValidations = new \ReflectionMethod($service, 'runPostValidations');
+        $runPostValidations->setAccessible(true);
+        $result = $runPostValidations->invoke(
+            $service,
+            $snapshot,
+            $calendarDays,
+            $plannedEntriesByDate,
+            ['2026-11-02' => []], // Sem bloco de almoço atribuído
+            $hoursAccounting,
+            [],
+            true
+        );
+
+        $byCode = collect($result['items'])->keyBy('code');
+
+        $this->assertFalse($result['all_passed']);
+        $this->assertSame('error', $byCode->get('post-shift-bounds')['status']);
+        $this->assertSame('warn', $byCode->get('post-lunch')['status']);
+        $this->assertSame('warn', $byCode->get('post-hours-sum')['status']);
+        $this->assertSame('warn', $byCode->get('post-school-empty')['status']);
+        $this->assertSame('error', $byCode->get('post-deterministic')['status']);
+    }
 }
