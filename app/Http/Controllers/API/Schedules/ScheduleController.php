@@ -43,12 +43,16 @@ class ScheduleController extends Controller
 
         $query = Schedule::query()
             ->with([
-                'assistant.user',
+                'assistant' => fn ($q) => $q->withTrashed()->with([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                    'school',
+                ]),
                 'school',
-                'assistant.school',
                 'scheduleEntries.activityType',
                 'scheduleEntries.scheduleRule',
-                'scheduleEntries.replacedAssistant.user',
+                'scheduleEntries.replacedAssistant' => fn ($q) => $q->withTrashed()->with([
+                    'user' => fn ($uq) => $uq->withTrashed(),
+                ]),
             ]);
 
         // Para administradores, filtra pela escola ativa do cabeçalho/contexto se fornecida.
@@ -496,12 +500,16 @@ class ScheduleController extends Controller
     public function show(Schedule $schedule): ScheduleResource
     {
         $schedule->load([
-            'assistant.user',
+            'assistant' => fn ($q) => $q->withTrashed()->with([
+                'user' => fn ($uq) => $uq->withTrashed(),
+                'school',
+            ]),
             'school',
-            'assistant.school',
             'scheduleEntries.activityType',
             'scheduleEntries.scheduleRule',
-            'scheduleEntries.replacedAssistant.user',
+            'scheduleEntries.replacedAssistant' => fn ($q) => $q->withTrashed()->with([
+                'user' => fn ($uq) => $uq->withTrashed(),
+            ]),
         ]);
 
         return new ScheduleResource($schedule);

@@ -12,11 +12,20 @@ class ScheduleResource extends JsonResource
         $assistant = $this->whenLoaded('assistant');
         $assistantName = null;
         $isTemporaryTransfer = false;
+        $isAnonymized = false;
+        $isInactive = false;
         $originSchoolId = null;
         $originSchoolName = null;
 
         if ($assistant) {
-            $assistantName = ($assistant->is_anonymized || $assistant->user?->anonymized_at)
+            $isAnonymized = (bool) ($assistant->is_anonymized || $assistant->user?->anonymized_at);
+            $isInactive = $isAnonymized
+                || $assistant->trashed()
+                || ! $assistant->user
+                || $assistant->user->trashed()
+                || ! $assistant->user->is_active;
+
+            $assistantName = $isAnonymized
                 ? 'Assistente Anonimizado'
                 : trim(($assistant->user?->first_name ?? '').' '.($assistant->user?->last_name ?? ''));
 
@@ -33,6 +42,8 @@ class ScheduleResource extends JsonResource
             'school_name' => $this->school?->name,
             'assistant_id' => $this->assistant_id,
             'assistant_name' => $assistantName,
+            'is_anonymized' => $isAnonymized,
+            'is_inactive' => $isInactive,
             'is_temporary_transfer' => $isTemporaryTransfer,
             'origin_school_id' => $originSchoolId,
             'origin_school_name' => $originSchoolName,

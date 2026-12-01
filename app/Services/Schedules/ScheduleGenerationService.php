@@ -84,6 +84,7 @@ class ScheduleGenerationService
         $daysSummary = [];
         $plannedEntriesByDate = [];
         $lunchBlocksByDate = [];
+        $transferPool = null;
 
         // =====================================================================
         // FASE 0: CICLO POR CADA DATA (DIA)
@@ -381,12 +382,14 @@ class ScheduleGenerationService
                 // -------------------------------------------------------------
                 $finalDeficits = $this->detectUncoveredSlices($dayAssignments, $rule, $effStart, $effEnd);
                 foreach ($finalDeficits as $deficit) {
+                    $transferPool ??= $this->loadTransferCandidatePool($schoolId, $startDate, $endDate);
                     $transferCandidates = $this->findTransferCandidates(
                         $schoolId,
                         $date,
                         $weekday,
                         $deficit['start'],
-                        $deficit['end']
+                        $deficit['end'],
+                        $transferPool
                     );
 
                     $conflicts[] = [
@@ -612,7 +615,8 @@ class ScheduleGenerationService
             $plannedEntriesByDate,
             $lunchBlocksByDate,
             $hoursAccounting,
-            $conflicts
+            $conflicts,
+            $preserveLocked
         );
 
         // 4. Persistir em Transação Curta verificando o Version Hash do Snapshot
@@ -1921,18 +1925,22 @@ class ScheduleGenerationService
      * Pesquisa candidatos de Mobilidade Temporária Inter-Escolas (available_for_transfer = true)
      * avaliando o impacto na escola de origem (causes_origin_shortfall: score 96 vs 72).
      *
-     * @return list<array<string, mixed>>
+    /**
+     * Pré-carrega em lote (O(1) queries) todos os assistentes transferíveis de outras escolas,
+     * as suas ausências no intervalo e as regras obrigatórias das escolas de origem,
+     * eliminando queries N+1 quando existem múltiplos défices ou candidatos.
+     *
+     * @return array{
+     *     candidates: Collection<int, Assistant>,
+     *     absences_by_assistant: Collection<string, Collection<int, Absence>>,
+     *     origin_rules_by_school: Collection<string, Collection<int, ScheduleRule>>
+     * }
      */
-    public function findTransferCandidates(
+    private function loadTransferCandidatePool(
         string $destinationSchoolId,
-        string $date,
-        int $weekday,
-        int $startMin,
-        int $endMin
+        string $startDate,
+        string $endDate
     ): array {
-        $startStr = $this->toTimeStr($startMin);
-        $endStr = $this->toTimeStr($endMin);
-
         $candidates = Assistant::with([
             'user',
             'school',
@@ -1948,17 +1956,76 @@ class ScheduleGenerationService
             ->orderBy('id')
             ->get();
 
+        if ($candidates->isEmpty()) {
+            return [
+                'candidates' => $candidates,
+                'absences_by_assistant' => collect(),
+                'origin_rules_by_school' => collect(),
+            ];
+        }
+
+        $candidateIds = $candidates->pluck('id')->all();
+        $originSchoolIds = $candidates->pluck('school_id')->filter()->unique()->values()->all();
+
+        $absencesByAssistant = Absence::whereIn('assistant_id', $candidateIds)
+            ->whereDate('valid_from', '<=', $endDate)
+            ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $startDate))
+            ->get()
+            ->groupBy('assistant_id');
+
+        $originRulesBySchool = ScheduleRule::with(['activityType', 'assistants'])
+            ->whereIn('school_id', $originSchoolIds)
+            ->where('type', 'mandatory')
+            ->whereDate('valid_from', '<=', $endDate)
+            ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $startDate))
+            ->get()
+            ->groupBy('school_id');
+
+        return [
+            'candidates' => $candidates,
+            'absences_by_assistant' => $absencesByAssistant,
+            'origin_rules_by_school' => $originRulesBySchool,
+        ];
+    }
+
+    /**
+     * @param  array{
+     *     candidates: Collection<int, Assistant>,
+     *     absences_by_assistant: Collection<string, Collection<int, Absence>>,
+     *     origin_rules_by_school: Collection<string, Collection<int, ScheduleRule>>
+     * }|null  $prefetchedPool
+     * @return list<array<string, mixed>>
+     */
+    public function findTransferCandidates(
+        string $destinationSchoolId,
+        string $date,
+        int $weekday,
+        int $startMin,
+        int $endMin,
+        ?array $prefetchedPool = null
+    ): array {
+        $startStr = $this->toTimeStr($startMin);
+        $endStr = $this->toTimeStr($endMin);
+
+        $pool = $prefetchedPool ?? $this->loadTransferCandidatePool($destinationSchoolId, $date, $date);
+        $candidates = $pool['candidates'];
+        $absencesByAssistant = $pool['absences_by_assistant'];
+        $originRulesBySchool = $pool['origin_rules_by_school'];
+
         $results = [];
         foreach ($candidates as $candidate) {
             $fullDayAbsence = false;
             $absenceOverlapsDeficit = false;
             $partialAbsenceDetail = null;
 
-            // Verificar faltas do assistente para a data
-            $absences = Absence::where('assistant_id', $candidate->id)
-                ->whereDate('valid_from', '<=', $date)
-                ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $date))
-                ->get();
+            // Verificar faltas do assistente para a data (em memória a partir do lote pré-carregado)
+            $absences = $absencesByAssistant->get($candidate->id, collect())
+                ->filter(function (Absence $abs) use ($date) {
+                    $from = $abs->valid_from?->format('Y-m-d');
+                    $until = $abs->valid_until?->format('Y-m-d');
+
+                    return ($from === null || $from <= $date) && ($until === null || $until >= $date);
+                });
 
             foreach ($absences as $abs) {
                 if (empty($abs->start_time) && empty($abs->end_time)) {
@@ -2078,26 +2145,26 @@ class ScheduleGenerationService
                 }
             }
 
-            // Verificar se causa rutura de mínimos em alguma regra obrigatória da escola de origem
-            $originRules = ScheduleRule::with('activityType')
-                ->where('school_id', $candidate->school_id)
-                ->where('type', 'mandatory')
-                ->whereDate('valid_from', '<=', $date)
-                ->where(fn ($q) => $q->whereNull('valid_until')->orWhereDate('valid_until', '>=', $date))
-                ->whereHas('assistants', fn ($q) => $q->where('assistants.id', $candidate->id))
-                ->get()
-                ->filter(function (ScheduleRule $r) use ($weekday, $startMin, $endMin) {
+            // Verificar se causa rutura de mínimos em alguma regra obrigatória da escola de origem (em memória)
+            $originRules = $originRulesBySchool->get($candidate->school_id, collect())
+                ->filter(function (ScheduleRule $r) use ($candidate, $date, $weekday, $startMin, $endMin) {
+                    $from = $r->valid_from?->format('Y-m-d');
+                    $until = $r->valid_until?->format('Y-m-d');
+                    if (($from !== null && $date < $from) || ($until !== null && $date > $until)) {
+                        return false;
+                    }
+
                     return in_array($weekday, $r->days_of_week ?? [], true)
-                        && $this->intervalsOverlap($startMin, $endMin, $this->toMinutes($r->period_start), $this->toMinutes($r->period_end));
+                        && $this->intervalsOverlap($startMin, $endMin, $this->toMinutes($r->period_start), $this->toMinutes($r->period_end))
+                        && $r->assistants->contains('id', $candidate->id);
                 });
 
             $causesOriginShortfall = false;
             $originImpactDetail = null;
 
             foreach ($originRules as $oRule) {
-                $availableCountInOrigin = $oRule->assistants()
-                    ->where('assistants.id', '!=', $candidate->id)
-                    ->whereNull('assistants.deleted_at')
+                $availableCountInOrigin = $oRule->assistants
+                    ->filter(fn (Assistant $a) => $a->id !== $candidate->id && $a->deleted_at === null)
                     ->count();
 
                 if ($availableCountInOrigin < $oRule->min) {
@@ -2184,14 +2251,24 @@ class ScheduleGenerationService
         array $plannedEntriesByDate,
         array $lunchBlocksByDate,
         array $hoursAccounting,
-        array $conflicts
+        array $conflicts,
+        bool $preserveLocked = true
     ): array {
         $windowViolations = 0;
+        $shiftBoundsViolations = 0;
         $overlapViolations = 0;
         $blockedViolations = 0;
         $lunchViolations = 0;
+        $lostLockedCount = 0;
+        $fixedHoursViolations = 0;
+        $hoursSumViolations = 0;
+        $optionalViolations = 0;
+        $schoolEmptySlices = 0;
+        $determinismViolations = 0;
 
+        $schoolId = (string) $snapshot['school_id'];
         $daysByDate = collect($calendarDays)->keyBy('date');
+        $rulesById = $snapshot['rules']->keyBy('id');
 
         foreach ($plannedEntriesByDate as $date => $entries) {
             $dayInfo = $daysByDate->get($date);
@@ -2203,21 +2280,215 @@ class ScheduleGenerationService
                 continue;
             }
 
+            $weekday = (int) $dayInfo['day_of_week'];
             $openMin = $this->toMinutes($dayInfo['opening_time']);
             $closeMin = $this->toMinutes($dayInfo['closing_time']);
+            $schoolHours = [
+                'opening' => $openMin,
+                'closing' => $closeMin,
+                'opening_str' => $dayInfo['opening_time'],
+                'closing_str' => $dayInfo['closing_time'],
+                'lunch_start' => ! empty($dayInfo['lunch_start']) ? $this->toMinutes(substr((string) $dayInfo['lunch_start'], 0, 5)) : null,
+                'lunch_end' => ! empty($dayInfo['lunch_end']) ? $this->toMinutes(substr((string) $dayInfo['lunch_end'], 0, 5)) : null,
+                'lunch_duration' => ! empty($dayInfo['lunch_duration_minutes']) ? (int) $dayInfo['lunch_duration_minutes'] : 60,
+            ];
+
+            // Verificar ordenação canónica determinística (Invariante R9)
+            for ($i = 1; $i < count($entries); $i++) {
+                $prev = $entries[$i - 1];
+                $curr = $entries[$i];
+                $cmp = strcmp($prev['start_time'], $curr['start_time'])
+                    ?: strcmp($prev['assistant_id'], $curr['assistant_id'])
+                    ?: strcmp($prev['end_time'], $curr['end_time']);
+                if ($cmp > 0) {
+                    $determinismViolations++;
+                }
+            }
 
             $byAssistant = collect($entries)->groupBy('assistant_id');
             foreach ($byAssistant as $assistantId => $aEntries) {
+                $shiftRes = $this->resolveEffectiveShift($snapshot, (string) $assistantId, $date, $weekday, $schoolHours);
+                $shift = $shiftRes['status'] === 'ok' ? $shiftRes['schedule'] : null;
+
                 $sorted = $aEntries->sortBy('start_min')->values()->all();
                 for ($i = 0; $i < count($sorted); $i++) {
                     $curr = $sorted[$i];
                     if (! $curr['is_locked'] && ($curr['start_min'] < $openMin || $curr['end_min'] > $closeMin)) {
                         $windowViolations++;
                     }
-                    if ($i > 0 && $curr['start_min'] < $sorted[$i - 1]['end_min']) {
-                        $overlapViolations++;
+                    if (! $curr['is_locked']) {
+                        if ($shift === null || $curr['start_min'] < $shift['entry_min'] || $curr['end_min'] > $shift['exit_min']) {
+                            $shiftBoundsViolations++;
+                        }
+                    }
+                    if ($this->checkAbsenceOrOutgoingTransfer($snapshot, (string) $assistantId, $schoolId, $date, $curr['start_min'], $curr['end_min']) !== null) {
+                        $blockedViolations++;
+                    }
+                    if ($i > 0) {
+                        $prev = $sorted[$i - 1];
+                        if ($curr['start_min'] < $prev['end_min']) {
+                            $overlapViolations++;
+                        }
+                        if ($prev['end_min'] === $curr['start_min']
+                            && $prev['activity_type_id'] === $curr['activity_type_id']
+                            && $prev['schedule_rule_id'] === $curr['schedule_rule_id']
+                            && $prev['is_locked'] === $curr['is_locked']
+                        ) {
+                            $determinismViolations++;
+                        }
+                    }
+                    if (! $curr['is_locked'] && ! empty($curr['schedule_rule_id'])) {
+                        $rule = $rulesById->get($curr['schedule_rule_id']);
+                        if ($rule) {
+                            $ruleStart = max($this->toMinutes($rule->period_start), $openMin);
+                            $ruleEnd = min($this->toMinutes($rule->period_end), $closeMin);
+                            if ($curr['start_min'] < $ruleStart || $curr['end_min'] > $ruleEnd) {
+                                $fixedHoursViolations++;
+                            }
+                        }
                     }
                 }
+            }
+
+            // Verificar preservação de bloqueios manuais válidos
+            if ($preserveLocked) {
+                foreach ($snapshot['locked_entries'][$date] ?? [] as $locked) {
+                    $lockStart = $this->toMinutes($locked['start_time']);
+                    $lockEnd = $this->toMinutes($locked['end_time']);
+                    $absenceReason = $this->checkAbsenceOrOutgoingTransfer(
+                        $snapshot,
+                        (string) $locked['assistant_id'],
+                        $schoolId,
+                        $date,
+                        $lockStart,
+                        $lockEnd
+                    );
+                    $lockShiftRes = $this->resolveEffectiveShift($snapshot, (string) $locked['assistant_id'], $date, $weekday, $schoolHours);
+                    if ($absenceReason !== null || $lockShiftRes['status'] === 'unavailable') {
+                        continue;
+                    }
+
+                    $preserved = collect($entries)->contains(function (array $e) use ($locked, $lockStart, $lockEnd) {
+                        return $e['assistant_id'] === $locked['assistant_id']
+                            && $e['activity_type_id'] === $locked['activity_type_id']
+                            && $e['is_locked'] === true
+                            && $e['start_min'] <= $lockStart
+                            && $e['end_min'] >= $lockEnd;
+                    });
+                    if (! $preserved) {
+                        $lostLockedCount++;
+                    }
+                }
+            }
+
+            // Verificar pausas mínimas de almoço para assistentes elegíveis com almoço ativo
+            $eligibleAssistants = $this->getSchoolAndIncomingAssistantsForDay($snapshot, $schoolId, $date);
+            foreach ($eligibleAssistants as $assistant) {
+                if ($this->hasFullDayAbsence($snapshot, $assistant->id, $date)) {
+                    continue;
+                }
+                $shiftRes = $this->resolveEffectiveShift($snapshot, $assistant->id, $date, $weekday, $schoolHours);
+                if ($shiftRes['status'] !== 'ok') {
+                    continue;
+                }
+                $shift = $shiftRes['schedule'];
+                if (! $shift['lunch_enabled'] || $shift['lunch_duration'] <= 0) {
+                    continue;
+                }
+
+                $partialAbsences = $this->getPartialAbsenceIntervals($snapshot, $assistant->id, $date, $shift['entry_min'], $shift['exit_min']);
+                $absenceCoversLunch = false;
+                if (! empty($partialAbsences) && $shift['lunch_start_min'] !== null && $shift['lunch_end_min'] !== null) {
+                    foreach ($partialAbsences as [$absStart, $absEnd]) {
+                        if ($absEnd > $shift['lunch_start_min'] && $absStart < $shift['lunch_end_min']) {
+                            $absenceCoversLunch = true;
+                            break;
+                        }
+                    }
+                }
+                if ($absenceCoversLunch) {
+                    continue;
+                }
+
+                $lunch = $lunchBlocksByDate[$date][$assistant->id] ?? null;
+                if ($lunch === null) {
+                    $lunchViolations++;
+
+                    continue;
+                }
+
+                $lunchStart = $this->toMinutes($lunch['start_time']);
+                $lunchEnd = $this->toMinutes($lunch['end_time']);
+                $lunchDur = $lunchEnd - $lunchStart;
+                $outsideLunchWindow = ($shift['lunch_start_min'] !== null && $lunchStart < $shift['lunch_start_min'])
+                    || ($shift['lunch_end_min'] !== null && $lunchEnd > $shift['lunch_end_min']);
+                $overlapsEntry = $byAssistant->get($assistant->id, collect())->contains(
+                    fn (array $e) => $this->intervalsOverlap($lunchStart, $lunchEnd, $e['start_min'], $e['end_min'])
+                );
+
+                if ($lunchDur < $shift['lunch_duration'] || $outsideLunchWindow || $overlapsEntry) {
+                    $lunchViolations++;
+                }
+            }
+
+            // Verificar que tarefas facultativas não colidem com défices obrigatórios para o mesmo assistente
+            $dayConflicts = array_filter($conflicts, fn (array $c) => ($c['date'] ?? null) === $date);
+            if (! empty($dayConflicts)) {
+                $optionalEntries = array_filter($entries, fn (array $e) => ($e['rule_type'] ?? null) === 'optional' && ! $e['is_locked']);
+                foreach ($optionalEntries as $optEntry) {
+                    foreach ($dayConflicts as $conflict) {
+                        $cStart = $this->toMinutes($conflict['period_start']);
+                        $cEnd = $this->toMinutes($conflict['period_end']);
+                        if (! $this->intervalsOverlap($optEntry['start_min'], $optEntry['end_min'], $cStart, $cEnd)) {
+                            continue;
+                        }
+                        $mandRule = $rulesById->get($conflict['rule_id'] ?? '');
+                        if ($mandRule && $mandRule->assistants->contains('id', $optEntry['assistant_id'])) {
+                            $optionalViolations++;
+                        }
+                    }
+                }
+            }
+
+            // Verificar cobertura contínua da escola (fatias de 15 min com 0 assistentes ativos)
+            if (! empty($entries)) {
+                for ($slice = $openMin; $slice < $closeMin; $slice += 15) {
+                    $sliceEnd = min($slice + 15, $closeMin);
+                    $covered = false;
+                    foreach ($entries as $e) {
+                        if ($e['start_min'] < $sliceEnd && $e['end_min'] > $slice) {
+                            $covered = true;
+                            break;
+                        }
+                    }
+                    if (! $covered) {
+                        $schoolEmptySlices++;
+                    }
+                }
+            }
+        }
+
+        // Reconciliar contabilidade horária com as entradas efetivamente planeadas
+        foreach ($hoursAccounting as $row) {
+            $date = $row['date'];
+            $assistantId = (string) $row['assistant_id'];
+            $reportedAssigned = (int) $row['assigned_specific_minutes'] + (int) $row['assigned_fallback_minutes'];
+            $actualAssigned = 0;
+            foreach ($plannedEntriesByDate[$date] ?? [] as $e) {
+                if ((string) $e['assistant_id'] === $assistantId) {
+                    $actualAssigned += ($e['end_min'] - $e['start_min']);
+                }
+            }
+
+            $hasNegative = $row['contracted_minutes'] < 0
+                || $row['assigned_specific_minutes'] < 0
+                || $row['assigned_fallback_minutes'] < 0
+                || $row['lunch_minutes'] < 0
+                || $row['absence_minutes'] < 0
+                || $row['school_closed_clipped_minutes'] < 0;
+
+            if ($hasNegative || $reportedAssigned !== $actualAssigned) {
+                $hoursSumViolations++;
             }
         }
 
@@ -2234,22 +2505,29 @@ class ScheduleGenerationService
 
         $items = [
             ['code' => 'post-window', 'status' => $windowViolations === 0 ? 'ok' : 'error', 'detail' => $windowViolations === 0 ? 'Nenhuma entrada fora da janela da escola.' : "{$windowViolations} entradas fora da janela da escola."],
-            ['code' => 'post-shift-bounds', 'status' => 'ok', 'detail' => 'Limites de turno dos assistentes verificados.'],
+            ['code' => 'post-shift-bounds', 'status' => $shiftBoundsViolations === 0 ? 'ok' : 'error', 'detail' => $shiftBoundsViolations === 0 ? 'Limites de turno dos assistentes verificados.' : "{$shiftBoundsViolations} entradas fora dos limites do turno efetivo."],
             ['code' => 'post-no-overlap', 'status' => $overlapViolations === 0 ? 'ok' : 'error', 'detail' => $overlapViolations === 0 ? 'Zero sobreposições de tarefas.' : "{$overlapViolations} sobreposições detetadas."],
             ['code' => 'post-blocked', 'status' => $blockedViolations === 0 ? 'ok' : 'error', 'detail' => $blockedViolations === 0 ? 'Nenhuma entrada ativa durante feriado ou ausência.' : "{$blockedViolations} entradas em período bloqueado."],
             ['code' => 'post-locked-absence', 'status' => $lockAbsenceCount === 0 ? 'ok' : 'warn', 'detail' => $lockAbsenceCount === 0 ? 'Sem bloqueios em assistentes ausentes.' : "{$lockAbsenceCount} bloqueios em assistentes ausentes excluídos da cobertura efetiva."],
-            ['code' => 'post-lunch', 'status' => $lunchViolations === 0 ? 'ok' : 'warn', 'detail' => 'Pausas mínimas de almoço preservadas.'],
-            ['code' => 'post-locked-kept', 'status' => 'ok', 'detail' => 'Entradas bloqueadas válidas preservadas.'],
-            ['code' => 'post-fixed-hours', 'status' => 'ok', 'detail' => 'Horários das regras mantidos nos intervalos configurados.'],
-            ['code' => 'post-hours-sum', 'status' => 'ok', 'detail' => 'Soma de horas contratuais, atribuídas e Apoio Escola validada.'],
+            ['code' => 'post-lunch', 'status' => $lunchViolations === 0 ? 'ok' : 'warn', 'detail' => $lunchViolations === 0 ? 'Pausas mínimas de almoço preservadas.' : "{$lunchViolations} assistente(s) sem pausa mínima de almoço válida."],
+            ['code' => 'post-locked-kept', 'status' => $lostLockedCount === 0 ? 'ok' : 'error', 'detail' => $lostLockedCount === 0 ? 'Entradas bloqueadas válidas preservadas.' : "{$lostLockedCount} entrada(s) bloqueada(s) válida(s) não preservada(s)."],
+            ['code' => 'post-fixed-hours', 'status' => $fixedHoursViolations === 0 ? 'ok' : 'error', 'detail' => $fixedHoursViolations === 0 ? 'Horários das regras mantidos nos intervalos configurados.' : "{$fixedHoursViolations} entrada(s) fora do intervalo configurado na regra."],
+            ['code' => 'post-hours-sum', 'status' => $hoursSumViolations === 0 ? 'ok' : 'warn', 'detail' => $hoursSumViolations === 0 ? 'Soma de horas contratuais, atribuídas e Apoio Escola validada.' : "{$hoursSumViolations} inconsistência(s) na reconciliação de minutos atribuídos."],
             ['code' => 'post-coverage-mand', 'status' => empty($conflicts) ? 'ok' : 'warn', 'detail' => empty($conflicts) ? 'Todas as regras obrigatórias cumpriram o mínimo.' : count($conflicts).' intervalos obrigatórios com défice registado.'],
-            ['code' => 'post-coverage-opt', 'status' => 'ok', 'detail' => 'Regras facultativas verificadas sem prejudicar obrigatórias.'],
-            ['code' => 'post-school-empty', 'status' => 'ok', 'detail' => 'Cobertura contínua da escola verificada.'],
-            ['code' => 'post-deterministic', 'status' => 'ok', 'detail' => 'Blocos adjacentes fundidos e ordenados canonicamente.'],
+            ['code' => 'post-coverage-opt', 'status' => $optionalViolations === 0 ? 'ok' : 'error', 'detail' => $optionalViolations === 0 ? 'Regras facultativas verificadas sem prejudicar obrigatórias.' : "{$optionalViolations} tarefa(s) facultativa(s) em conflito com défice obrigatório."],
+            ['code' => 'post-school-empty', 'status' => $schoolEmptySlices === 0 ? 'ok' : 'warn', 'detail' => $schoolEmptySlices === 0 ? 'Cobertura contínua da escola verificada.' : "{$schoolEmptySlices} intervalo(s) de 15 min sem nenhum assistente ativo na escola."],
+            ['code' => 'post-deterministic', 'status' => $determinismViolations === 0 ? 'ok' : 'error', 'detail' => $determinismViolations === 0 ? 'Blocos adjacentes fundidos e ordenados canonicamente.' : "{$determinismViolations} violação(ões) de fusão ou ordenação determinística."],
         ];
 
         return [
-            'all_passed' => $windowViolations === 0 && $overlapViolations === 0 && $blockedViolations === 0,
+            'all_passed' => $windowViolations === 0
+                && $shiftBoundsViolations === 0
+                && $overlapViolations === 0
+                && $blockedViolations === 0
+                && $lostLockedCount === 0
+                && $fixedHoursViolations === 0
+                && $optionalViolations === 0
+                && $determinismViolations === 0,
             'items' => $items,
         ];
     }
