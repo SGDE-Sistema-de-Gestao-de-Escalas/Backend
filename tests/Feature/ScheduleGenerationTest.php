@@ -1145,4 +1145,186 @@ public function test_idempotency_key_reused_with_other_range_generates_fresh_sch
         // Não deve devolver o cache do primeiro porque o preserve_locked é diferente
         $this->assertNotSame($resp1->json('generated_at'), $resp2->json('generated_at'));
     }
+
+    public function test_post_validations_detect_real_invariant_violations(): void
+    {
+        $assistant = $this->createAssistantWithShift(
+            name: 'Assistente Auditoria',
+            internalNumber: 'P900',
+            entryTime: '08:00:00',
+            exitTime: '16:00:00',
+            lunchEnabled: true,
+            lunchStart: '12:00:00',
+            lunchEnd: '14:00:00',
+            lunchDuration: 60,
+            days: [0]
+        );
+
+        $service = app(\App\Services\Schedules\ScheduleGenerationService::class);
+
+        $loadSnapshot = new \ReflectionMethod($service, 'loadSnapshot');
+        $loadSnapshot->setAccessible(true);
+        $snapshot = $loadSnapshot->invoke($service, $this->school->id, '2026-11-02', '2026-11-02');
+
+        $calendarDays = [[
+            'date' => '2026-11-02',
+            'day_of_week' => 0,
+            'is_open' => true,
+            'opening_time' => '08:00',
+            'closing_time' => '18:00',
+            'lunch_start' => '12:00',
+            'lunch_end' => '14:00',
+            'lunch_duration_minutes' => 60,
+        ]];
+
+        // Entradas deliberadamente inválidas: fora do turno (17:00), adjacentes por fundir e horas mal reconciliadas
+        $plannedEntriesByDate = [
+            '2026-11-02' => [
+                [
+                    'assistant_id' => $assistant->id,
+                    'activity_type_id' => $this->portaria->id,
+                    'schedule_rule_id' => null,
+                    'start_min' => 480,
+                    'end_min' => 540,
+                    'start_time' => '08:00',
+                    'end_time' => '09:00',
+                    'is_locked' => false,
+                    'rule_type' => 'fallback',
+                ],
+                [
+                    'assistant_id' => $assistant->id,
+                    'activity_type_id' => $this->portaria->id,
+                    'schedule_rule_id' => null,
+                    'start_min' => 540,
+                    'end_min' => 1020,
+                    'start_time' => '09:00',
+                    'end_time' => '17:00',
+                    'is_locked' => false,
+                    'rule_type' => 'fallback',
+                ],
+            ],
+        ];
+
+        $hoursAccounting = [[
+            'date' => '2026-11-02',
+            'assistant_id' => $assistant->id,
+            'assistant_name' => 'Assistente Auditoria',
+            'contracted_minutes' => 420,
+            'assigned_specific_minutes' => 0,
+            'assigned_fallback_minutes' => 120, // Não bate certo com os 540 min planeados
+            'lunch_minutes' => 0,
+            'absence_minutes' => 0,
+            'school_closed_clipped_minutes' => 0,
+        ]];
+
+        $runPostValidations = new \ReflectionMethod($service, 'runPostValidations');
+        $runPostValidations->setAccessible(true);
+        $result = $runPostValidations->invoke(
+            $service,
+            $snapshot,
+            $calendarDays,
+            $plannedEntriesByDate,
+            ['2026-11-02' => []], // Sem bloco de almoço atribuído
+            $hoursAccounting,
+            [],
+            true
+        );
+
+        $byCode = collect($result['items'])->keyBy('code');
+
+        $this->assertFalse($result['all_passed']);
+        $this->assertSame('error', $byCode->get('post-shift-bounds')['status']);
+        $this->assertSame('warn', $byCode->get('post-lunch')['status']);
+        $this->assertSame('warn', $byCode->get('post-hours-sum')['status']);
+        $this->assertSame('warn', $byCode->get('post-school-empty')['status']);
+        $this->assertSame('error', $byCode->get('post-deterministic')['status']);
+    }
+
+    public function test_find_transfer_candidates_avoids_n_plus_one_queries(): void
+    {
+        $otherSchool = School::create([
+            'name' => 'Escola Secundária N+1',
+            'acronym' => 'ESN',
+            'active' => true,
+        ]);
+
+        $originActivity = ActivityType::create([
+            'school_id' => $otherSchool->id,
+            'name' => 'Portaria Origem',
+            'color' => '#3B82F6',
+            'active' => true,
+        ]);
+
+        $externals = [];
+        for ($i = 1; $i <= 6; $i++) {
+            $externals[] = $this->createAssistantWithShift(
+                name: "Externo {$i}",
+                internalNumber: "EXT-0{$i}",
+                entryTime: '08:00:00',
+                exitTime: '16:00:00',
+                lunchEnabled: true,
+                lunchStart: '12:00:00',
+                lunchEnd: '13:00:00',
+                lunchDuration: 60,
+                days: [0],
+                school: $otherSchool,
+                availableForTransfer: true
+            );
+        }
+
+        // Regra na escola de origem com apenas 1 assistente (sem suplente -> causes_origin_shortfall = true)
+        $tightRule = ScheduleRule::create([
+            'school_id' => $otherSchool->id,
+            'activity_type_id' => $originActivity->id,
+            'period_start' => '08:00',
+            'period_end' => '10:00',
+            'min' => 1,
+            'type' => 'mandatory',
+            'valid_from' => '2026-01-01',
+            'days_of_week' => [0],
+        ]);
+        $tightRule->assistants()->attach($externals[0]->id, ['priority' => 1]);
+
+        // Regra na escola de origem com suplente (min=1, 2 assistentes -> causes_origin_shortfall = false)
+        $coveredRule = ScheduleRule::create([
+            'school_id' => $otherSchool->id,
+            'activity_type_id' => $originActivity->id,
+            'period_start' => '08:00',
+            'period_end' => '10:00',
+            'min' => 1,
+            'type' => 'mandatory',
+            'valid_from' => '2026-01-01',
+            'days_of_week' => [0],
+        ]);
+        $coveredRule->assistants()->attach($externals[1]->id, ['priority' => 1]);
+        $coveredRule->assistants()->attach($externals[2]->id, ['priority' => 2]);
+
+        $service = app(\App\Services\Schedules\ScheduleGenerationService::class);
+        $loadPool = new \ReflectionMethod($service, 'loadTransferCandidatePool');
+        $loadPool->setAccessible(true);
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+
+        $pool = $loadPool->invoke($service, $this->school->id, '2026-11-02', '2026-11-30');
+        $queriesForPool = count(DB::getQueryLog());
+
+        // Chamar findTransferCandidates várias vezes com o pool pré-carregado não pode disparar NENHUMA query SQL adicional
+        $first = $service->findTransferCandidates($this->school->id, '2026-11-02', 0, 480, 600, $pool);
+        $second = $service->findTransferCandidates($this->school->id, '2026-11-09', 0, 480, 600, $pool);
+        $queriesAfterCalls = count(DB::getQueryLog());
+
+        DB::disableQueryLog();
+
+        // Pool usa apenas queries em lote constantes (sem escalar com o nº de assistentes ou regras)
+        $this->assertLessThanOrEqual(11, $queriesForPool);
+        $this->assertSame($queriesForPool, $queriesAfterCalls);
+
+        $byId = collect($first)->keyBy('assistant_id');
+        $this->assertCount(6, $first);
+        $this->assertCount(6, $second);
+        $this->assertTrue($byId->get($externals[0]->id)['causes_origin_shortfall']);
+        $this->assertFalse($byId->get($externals[1]->id)['causes_origin_shortfall']);
+        $this->assertFalse($byId->get($externals[3]->id)['causes_origin_shortfall']);
+    }
 }
